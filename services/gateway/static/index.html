@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>缩略图网关 · 共享重试名额试验台</title>
+<style>
+  :root { --line:#d8dee9; --bg:#f5f7fa; --ink:#1f2937; --muted:#6b7280;
+          --blue:#2563eb; --green:#15803d; --red:#b91c1c; --amber:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+         color:var(--ink); background:var(--bg); }
+  header { background:#111827; color:#fff; padding:14px 22px; }
+  header h1 { margin:0; font-size:18px; }
+  header p { margin:4px 0 0; color:#9ca3af; font-size:12px; }
+  .wrap { display:grid; grid-template-columns: 360px 1fr; gap:16px; padding:16px 22px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin-bottom:16px; }
+  .card h2 { margin:0 0 10px; font-size:15px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:8px 0 3px; }
+  input, textarea, select { width:100%; padding:7px 9px; border:1px solid var(--line);
+          border-radius:6px; font:inherit; }
+  textarea { min-height:130px; font-family:ui-monospace,Menlo,monospace; font-size:12.5px; }
+  button { border:0; border-radius:6px; padding:8px 14px; font:inherit; cursor:pointer; margin:8px 6px 0 0; }
+  .primary { background:var(--blue); color:#fff; }
+  .ghost { background:#e5e7eb; color:#374151; }
+  .danger { background:#fee2e2; color:var(--red); }
+  .row { display:flex; gap:10px; } .row > div { flex:1; }
+  .kv { display:grid; grid-template-columns: auto 1fr; gap:3px 14px; font-size:13px; }
+  .kv b { font-variant-numeric: tabular-nums; }
+  .big { font-size:30px; font-weight:700; font-variant-numeric: tabular-nums; }
+  .hint { font-size:12px; color:var(--muted); margin-top:6px; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { border-bottom:1px solid var(--line); padding:5px 8px; text-align:left;
+           font-variant-numeric: tabular-nums; white-space:nowrap; }
+  th { color:var(--muted); font-weight:600; background:#f9fafb; position:sticky; top:0; }
+  .tag { display:inline-block; padding:1px 7px; border-radius:999px; font-size:11.5px; }
+  .t-ok { background:#dcfce7; color:var(--green); }
+  .t-503, .t-err { background:#fee2e2; color:var(--red); }
+  .t-504 { background:#fef3c7; color:var(--amber); }
+  .t-retry { background:#dbeafe; color:var(--blue); }
+  .scroll { max-height:300px; overflow:auto; border:1px solid var(--line); border-radius:8px; }
+  .muted { color:var(--muted); font-size:12px; }
+  .bar { height:8px; border-radius:4px; background:#e5e7eb; overflow:hidden; margin-top:4px; }
+  .bar i { display:block; height:100%; background:var(--blue); }
+  pre#msg { white-space:pre-wrap; word-break:break-all; margin:8px 0 0; font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>缩略图网关 · 共享重试名额试验台</h1>
+  <p>Flask 代理真实 HTTP 转发 ｜ 首发每 4 次 200 补 1 名额 ｜ 名额上限 2 ｜ 首发 503 有名额才重试一次 ｜ 首发与重试共用查询时限</p>
+</header>
+
+<div class="wrap">
+  <div>
+    <div class="card">
+      <h2>① 样例上游脚本</h2>
+      <p class="muted" style="margin-top:0">每行一次调用：<code>状态码 延时秒</code>，按调用顺序生效；超出后用默认值。</p>
+      <textarea id="script" placeholder="503 0.1
+200 0.2
+200 0.1"></textarea>
+      <div class="row">
+        <div><label>默认状态码</label><input id="defStatus" type="number" value="200"></div>
+        <div><label>默认延时(秒)</label><input id="defDelay" type="number" step="0.05" value="0"></div>
+      </div>
+      <button class="primary" onclick="saveConfig()">应用脚本</button>
+      <button class="ghost" onclick="resetUpstream()">重置上游计数</button>
+      <p class="hint">上游已被调用 <b id="upCount">–</b> 次（含首发与重试的每次实际转发）</p>
+    </div>
+
+    <div class="card">
+      <h2>② 共享重试名额</h2>
+      <div class="big" id="tokens">–</div>
+      <div class="kv" style="margin-top:6px">
+        <span class="muted">首发200累计</span><b id="f200">–</b>
+        <span class="muted">已补名额</span><b id="refilled">–</b>
+        <span class="muted">已消耗</span><b id="consumed">–</b>
+      </div>
+      <div class="bar"><i id="progBar" style="width:0%"></i></div>
+      <div class="hint">距下一次补发还需 <b id="progNeed">–</b> 次首发 200（每 4 次补 1，存满 2 后进度挂起）</div>
+      <button class="danger" onclick="resetBudget()">清零名额</button>
+    </div>
+
+    <div class="card">
+      <h2>③ 发起查询</h2>
+      <div class="row">
+        <div><label>并发查询数</label><input id="concurrency" type="number" value="4" min="1" max="32"></div>
+        <div><label>查询时限(秒)</label><input id="deadline" type="number" step="0.1" value="1.5"></div>
+      </div>
+      <button class="primary" onclick="runQueries()">并发发起</button>
+      <button class="ghost" onclick="resetLogs()">清空转发日志</button>
+      <pre id="msg"></pre>
+    </div>
+  </div>
+
+  <div>
+    <div class="card">
+      <h2>④ 查询结果（作业轮询）</h2>
+      <div class="scroll"><table id="jobTable">
+        <thead><tr><th>查询ID</th><th>结果</th><th>HTTP</th><th>转发次数</th><th>各次(状态/耗时/上游序号)</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </div>
+    <div class="card">
+      <h2>⑤ 网关实际转发记录</h2>
+      <div class="scroll"><table id="fwdTable">
+        <thead><tr><th>时间</th><th>查询ID</th><th>第几发</th><th>上游序号</th><th>状态</th><th>耗时(s)</th><th>说明</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </div>
+    <div class="card">
+      <h2>⑥ 上游视角调用记录</h2>
+      <div class="scroll"><table id="upTable">
+        <thead><tr><th>序号</th><th>查询ID</th><th>第几发</th><th>状态</th><th>延时(s)</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const msg = t => { $("msg").textContent = t; };
+async function api(path, opts={}) {
+  const r = await fetch(path, {headers:{"Content-Type":"application/json"}, ...opts});
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`${path} -> ${r.status} ${JSON.stringify(data)}`);
+  return data;
+}
+function tag(text, cls) { return `<span class="tag ${cls}">${text}</span>`; }
+function resultTag(r) {
+  const map = { ok:["t-ok","首发200"], retry_ok:["t-retry","重试成功"],
+    no_token_503:["t-503","无名额·503"], retry_failed:["t-503","重试仍失败"],
+    timeout:["t-504","首发超时"], retry_timeout:["t-504","重试超时"],
+    deadline_before_retry:["t-504","到期未重试"], bad_gateway:["t-err","连接失败"],
+    retry_bad_gateway:["t-err","重试连接失败"], passthrough:["t-err","状态透传"] };
+  const [cls, txt] = map[r] || ["t-err", r];
+  return tag(txt, cls);
+}
+
+async function saveConfig() {
+  const lines = $("script").value.split("\n").map(s => s.trim()).filter(Boolean);
+  const script = lines.map(l => {
+    const [status, delay=0] = l.split(/\s+/);
+    return { status: Number(status), delay: Number(delay) };
+  });
+  try {
+    await api("/api/upstream/config", { method:"POST", body: JSON.stringify({
+      script, default_status: Number($("defStatus").value),
+      default_delay: Number($("defDelay").value) }) });
+    msg("已应用：" + script.length + " 条脚本条目");
+    refreshAll();
+  } catch (e) { msg(String(e)); }
+}
+async function resetUpstream() {
+  await api("/api/upstream/reset", {method:"POST"}); refreshAll(); msg("上游计数已重置");
+}
+async function resetBudget() { await api("/api/budget/reset", {method:"POST"}); refreshAll(); msg("名额已清零"); }
+async function resetLogs() { await api("/api/forwards/reset", {method:"POST"}); refreshAll(); msg("转发日志已清空"); }
+
+async function runQueries() {
+  const body = { concurrency: Number($("concurrency").value), deadline: Number($("deadline").value) };
+  $("jobTable").querySelector("tbody").innerHTML = "";
+  try {
+    const { job_id, query_ids } = await api("/api/queries", {method:"POST", body: JSON.stringify(body)});
+    msg(`作业 ${job_id.slice(0,8)} 已提交，${query_ids.length} 个查询并发执行，轮询中…`);
+    const t0 = Date.now();
+    const timer = setInterval(async () => {
+      const job = await api(`/api/jobs/${job_id}`);
+      renderBudget(job.query_results ? job.query_results[0]?.budget : null);
+      if (job.finished_at || Date.now() - t0 > 30000) {
+        clearInterval(timer);
+        const results = job.query_results || [];
+        const tb = $("jobTable").querySelector("tbody");
+        tb.innerHTML = results.map(r => `<tr>
+          <td>${r.query_id}</td><td>${resultTag(r.result)}</td><td>${r.status}</td>
+          <td>${r.attempts.length}</td>
+          <td>${r.attempts.map(a => `${a.attempt===1?"首发":"重试"}:${a.status ?? a.outcome}/${(a.elapsed??0).toFixed(3)}s/上游#${a.upstream_seq ?? "–"}`).join(" ｜ ")}</td>
+        </tr>`).join("");
+        msg(`作业完成：${results.map(r=>r.query_id.split("-").pop()+"→"+r.status).join(" ")}`);
+        refreshAll();
+      }
+    }, 200);
+  } catch (e) { msg(String(e)); }
+}
+
+function renderBudget(partial) {
+  api("/api/budget").then(b => {
+    $("tokens").textContent = b.tokens + " / " + b.max_tokens;
+    $("f200").textContent = b.first_200_total;
+    $("refilled").textContent = b.refilled_total;
+    $("consumed").textContent = b.consumed_total;
+    const pct = (b.progress / b.refill_every) * 100;
+    $("progBar").style.width = pct + "%";
+    $("progNeed").textContent = b.refill_every - b.progress;
+  });
+}
+
+async function refreshAll() {
+  renderBudget();
+  const [fwd, up] = await Promise.all([api("/api/forwards"), api("/api/upstream/state")]);
+  $("upCount").textContent = up.call_count;
+  $("fwdTable").querySelector("tbody").innerHTML = fwd.map(f => `<tr>
+    <td>${f.ts}</td><td>${f.query_id}</td>
+    <td>${f.attempt===1?"首发":"重试"}</td><td>${f.upstream_seq ?? "–"}</td>
+    <td>${f.status==null ? "–" : tag(f.status, f.status===200?"t-ok":"t-503")}</td>
+    <td>${(f.elapsed??0).toFixed(3)}</td><td class="muted">${f.outcome}${f.error?(" "+f.error):""}</td>
+  </tr>`).join("");
+  $("upTable").querySelector("tbody").innerHTML = up.calls.map(c => `<tr>
+    <td>#${c.seq}</td><td>${c.query_id}</td><td>${c.attempt}</td>
+    <td>${tag(c.status, c.status===200?"t-ok":"t-503")}</td><td>${c.delay.toFixed(3)}</td>
+  </tr>`).join("");
+}
+refreshAll();
+setInterval(refreshAll, 2000);
+</script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+services:
+  upstream:
+    build: ./services/upstream
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/admin/state')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  gateway:
+    build: ./services/gateway
+    environment:
+      UPSTREAM_BASE: http://upstream:8000
+    ports:
+      - "8080:8080"
+    depends_on:
+      upstream:
+        condition: service_healthy
