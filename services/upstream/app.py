@@ -4,6 +4,11 @@
 - 依次为第 1、2、3... 次调用指定 (状态码, 延时秒)；
 - 超出脚本长度的调用使用 default_status / default_delay；
 - /thumb 走真实 HTTP 被网关转发，每次调用都会留下记录，供网页核对转发次数。
+
+诊断记录（_diag）独立于普通调用记录（_state["calls"]）：
+- 普通记录在 /admin/reset 时清空、且只保留最近 200 条（会滚动）；
+- 诊断记录带独立锁、独立滚动上限，/admin/reset 与普通日志清空都不影响它，
+  供网关在观察窗截止后核对“超时后上游仍被占用”的真实处理时段。
 """
 
 from __future__ import annotations
@@ -12,6 +17,9 @@ import threading
 import time
 
 from flask import Flask, jsonify, request
+
+# 诊断记录独立滚动上限（普通 calls 只留 200 条，诊断口径单独放宽）
+DIAG_MAX = 2000
 
 # 1x1 PNG（最小合法 PNG）
 PNG_1X1 = bytes.fromhex(
@@ -30,6 +38,10 @@ _state: dict = {
     "calls": [],             # 每次实际响应记录
 }
 
+# 独立诊断存储：与普通调用记录分开，普通日志清空/滚动不影响诊断核对
+_diag_lock = threading.Lock()
+_diag: list[dict] = []
+
 
 def _entry_for(index: int) -> dict:
     if index < len(_state["script"]):
@@ -46,6 +58,27 @@ def thumb():
         delay = float(entry.get("delay", 0.0) or 0.0)
         _state["call_count"] += 1
 
+    query_id = request.headers.get("X-Query-Id", "-")
+    attempt = request.headers.get("X-Attempt", "-")
+    # 诊断记录在进入实际处理时就写入起点：即便网关已超时断开，
+    # 起点仍保留，截止时若无终点即代表“仍在处理”。
+    start_wall = time.time()
+    diag_record = {
+        "seq": index + 1,
+        "query_id": query_id,
+        "attempt": attempt,
+        "status": status,
+        "delay": delay,
+        "start_wall": start_wall,
+        "end_wall": None,
+        "start_iso": time.strftime("%H:%M:%S", time.localtime(start_wall))
+        + f".{int(start_wall * 1000) % 1000:03d}",
+    }
+    with _diag_lock:
+        _diag.append(diag_record)
+        if len(_diag) > DIAG_MAX:
+            del _diag[: len(_diag) - DIAG_MAX]
+
     # 延时放在锁外，避免慢调用阻塞管理接口
     if delay > 0:
         time.sleep(delay)
@@ -54,14 +87,18 @@ def thumb():
         "seq": index + 1,
         "status": status,
         "delay": delay,
-        "query_id": request.headers.get("X-Query-Id", "-"),
-        "attempt": request.headers.get("X-Attempt", "-"),
+        "query_id": query_id,
+        "attempt": attempt,
         "ts": time.time(),
     }
     with _lock:
         _state["calls"].append(record)
         if len(_state["calls"]) > 200:
             del _state["calls"][: len(_state["calls"]) - 200]
+
+    # 处理结束（响应即将返回）时补终点；观察截止前未补到的即仍在处理
+    with _diag_lock:
+        diag_record["end_wall"] = time.time()
 
     if status == 200:
         return PNG_1X1, 200, {
@@ -87,6 +124,13 @@ def admin_state():
                 "calls": list(_state["calls"]),
             }
         )
+
+
+@app.get("/admin/diagnostics")
+def admin_diagnostics():
+    """诊断记录：独立于普通调用记录，/admin/reset 与普通日志清空都不动它。"""
+    with _diag_lock:
+        return jsonify({"records": [dict(r) for r in _diag]})
 
 
 @app.post("/admin/config")

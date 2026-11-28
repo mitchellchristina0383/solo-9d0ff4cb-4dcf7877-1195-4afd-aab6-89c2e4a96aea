@@ -91,25 +91,49 @@
       <button class="ghost" onclick="resetLogs()">清空转发日志</button>
       <pre id="msg"></pre>
     </div>
+
+    <div class="card">
+      <h2>④ 超时占用诊断（单批追踪）</h2>
+      <p class="muted" style="margin-top:0">沿用当前上游脚本、HTTP 转发与名额规则发起一批，
+      作业结束后再观察 <b>5 秒</b>；统计各查询<b>超时后仍占用上游的时长总和</b>与
+      <b>同时占用峰值</b>。一次只追踪一批，统计在观察截止时冻结，清空日志不影响结果。</p>
+      <div class="row">
+        <div><label>诊断并发数</label><input id="diagConcurrency" type="number" value="3" min="1" max="32"></div>
+        <div><label>诊断查询时限(秒)</label><input id="diagDeadline" type="number" step="0.1" value="0.4"></div>
+      </div>
+      <button class="primary" id="diagBtn" onclick="runDiagnostic()">发起诊断批次</button>
+      <div class="kv" style="margin-top:10px">
+        <span class="muted">阶段</span><b id="diagPhase">–</b>
+        <span class="muted">作业</span><b id="diagJob">–</b>
+        <span class="muted">观察截止</span><b id="diagCutoff">–</b>
+        <span class="muted">超时后占用总时长</span><b id="diagTotal">–</b>
+        <span class="muted">同时占用峰值</span><b id="diagPeak">–</b>
+      </div>
+      <div id="diagNote" class="hint"></div>
+      <div class="scroll" style="margin-top:8px;max-height:220px"><table id="diagTable">
+        <thead><tr><th>查询ID</th><th>第几发</th><th>超时时刻</th><th>上游处理起/止</th><th>超时后占用(s)</th><th>截止时仍在处理</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </div>
   </div>
 
   <div>
     <div class="card">
-      <h2>④ 查询结果（作业轮询）</h2>
+      <h2>⑤ 查询结果（作业轮询）</h2>
       <div class="scroll"><table id="jobTable">
         <thead><tr><th>查询ID</th><th>结果</th><th>HTTP</th><th>转发次数</th><th>各次(状态/耗时/上游序号)</th></tr></thead>
         <tbody></tbody>
       </table></div>
     </div>
     <div class="card">
-      <h2>⑤ 网关实际转发记录</h2>
+      <h2>⑥ 网关实际转发记录</h2>
       <div class="scroll"><table id="fwdTable">
         <thead><tr><th>时间</th><th>查询ID</th><th>第几发</th><th>上游序号</th><th>状态</th><th>耗时(s)</th><th>说明</th></tr></thead>
         <tbody></tbody>
       </table></div>
     </div>
     <div class="card">
-      <h2>⑥ 上游视角调用记录</h2>
+      <h2>⑦ 上游视角调用记录</h2>
       <div class="scroll"><table id="upTable">
         <thead><tr><th>序号</th><th>查询ID</th><th>第几发</th><th>状态</th><th>延时(s)</th></tr></thead>
         <tbody></tbody>
@@ -196,6 +220,69 @@ function renderBudget(partial) {
   });
 }
 
+const DIAG_PHASE_TEXT = { running:"查询执行中", observing:"观察中（作业已结束，再观察 5 秒）",
+  done:"已完成（截止时冻结）", unavailable:"无法核对" };
+let diagTimer = null;
+
+function renderDiagnostic(s) {
+  if (!s || s.status === "idle") {
+    $("diagPhase").textContent = "空闲";
+    $("diagJob").textContent = "–";
+    $("diagCutoff").textContent = "–";
+    $("diagTotal").textContent = "–";
+    $("diagPeak").textContent = "–";
+    $("diagNote").textContent = "";
+    $("diagTable").querySelector("tbody").innerHTML = "";
+    $("diagBtn").disabled = false;
+    return;
+  }
+  const active = s.phase === "running" || s.phase === "observing";
+  $("diagBtn").disabled = active;
+  $("diagPhase").textContent = DIAG_PHASE_TEXT[s.phase] || s.phase;
+  $("diagJob").textContent = (s.job_id || "").slice(0, 8) + "（" + s.concurrency + " 查询 / 时限 " + s.deadline + "s）";
+  $("diagCutoff").textContent = s.cutoff_at || "–";
+  if (s.phase === "unavailable") {
+    $("diagTotal").textContent = "无法核对";
+    $("diagPeak").textContent = "无法核对";
+    $("diagNote").innerHTML = '<span style="color:var(--red)">' + (s.note || "无法核对") + "</span>";
+    $("diagTable").querySelector("tbody").innerHTML = "";
+    return;
+  }
+  $("diagNote").textContent = s.phase === "done"
+    ? ("截止时仍在处理的查询：" + (s.still_processing.length ? s.still_processing.map(x => x.query_id + "(第" + x.attempt + "发)").join("、") : "无"))
+    : "";
+  if (s.phase === "done") {
+    $("diagTotal").textContent = (s.total_linger_seconds ?? 0).toFixed(3) + " s";
+    $("diagPeak").textContent = s.peak_concurrent + " 个";
+  } else {
+    $("diagTotal").textContent = "统计中…";
+    $("diagPeak").textContent = "统计中…";
+  }
+  $("diagTable").querySelector("tbody").innerHTML = (s.per_query || []).map(p => `<tr>
+    <td>${p.query_id}</td>
+    <td>${p.attempt===1?"首发":"重试"}</td>
+    <td>${p.timeout_at ?? "–"}</td>
+    <td>${p.upstream_start ?? "–"} ～ ${p.upstream_end ?? "<span style='color:var(--amber)'>未结束</span>"}</td>
+    <td>${(p.linger_seconds ?? 0).toFixed(3)}</td>
+    <td>${p.still_processing ? tag("仍在处理","t-504") : (p.note ? `<span style="color:var(--red)">${p.note}</span>` : "否")}</td>
+  </tr>`).join("");
+}
+
+async function runDiagnostic() {
+  const body = { concurrency: Number($("diagConcurrency").value),
+                 deadline: Number($("diagDeadline").value) };
+  try {
+    await api("/api/diagnostics", { method:"POST", body: JSON.stringify(body) });
+    msg("诊断批次已发起，查询照常返回；作业结束后观察 5 秒再冻结统计…");
+    if (diagTimer) clearInterval(diagTimer);
+    diagTimer = setInterval(async () => {
+      const s = await api("/api/diagnostics/current");
+      renderDiagnostic(s);
+      if (s.phase === "done" || s.phase === "unavailable") clearInterval(diagTimer);
+    }, 300);
+  } catch (e) { msg(String(e)); }
+}
+
 async function refreshAll() {
   renderBudget();
   const [fwd, up] = await Promise.all([api("/api/forwards"), api("/api/upstream/state")]);
@@ -213,6 +300,7 @@ async function refreshAll() {
 }
 refreshAll();
 setInterval(refreshAll, 2000);
+api("/api/diagnostics/current").then(renderDiagnostic).catch(() => {});
 </script>
 </body>
 </html>
